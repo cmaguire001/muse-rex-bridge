@@ -75,6 +75,52 @@ through the guard, and `watch` reported done (exit 0) — no
 ownership disruption. Transcript and honest limits:
 [docs/demo-rexpocket.md](docs/demo-rexpocket.md).
 
+## Three jobs it's built for
+
+### 1. Multi-agent traffic control — one queue, not four panes
+
+Running three or four coding agents means three or four permission
+prompts landing at random times, in panes you are not looking at.
+Today the bridge gives a supervisor the primitives to run that queue:
+`sessions` to see what exists, `watch` per pane to learn which agent
+is done, waiting, or errored, `capture` to read the exact prompt, and
+approval-gated `send` to answer it. Your assistant reports one list —
+"agent 2 wants approval, agent 4 finished, agent 1 errored" — instead
+of you tab-hunting.
+
+**Roadmap, not shipped:** a built-in queue view (`watch` across all
+panes at once, one prioritized list) is scoped in #26.
+Until it lands, the queue lives in your assistant or script, built on
+the per-pane commands above.
+
+### 2. The overnight babysitter — wake up to done, not dead
+
+Kick off the long refactor, migration, or test run before bed.
+`watch` exits **done** (0), **waiting** (2), **error** (3), or
+**timeout** (4), so a script or assistant can branch on what actually
+happened: report success, surface the prompt that needs you, or
+capture the traceback while it is still on screen. No more finding a
+pane that died at 2 a.m. with the evidence scrolled away.
+
+Shipped today, with one honest limit: "done" means the screen went
+quiet, so a silent compile can look finished. Pair the timeout with
+your job's real duration.
+
+### 3. An approval trail for agent typing
+
+When an assistant can type into terminals, "who approved what, exactly?"
+matters. Every `send` here refuses without `--yes`, the approved text
+is the exact text typed, and partial or uncertain delivery exits `5`
+instead of pretending success — so the approval conversation and the
+delivery result are both on record, and a half-delivered command is
+never blind-retried.
+
+**Roadmap, not shipped:** an append-only audit log (timestamp, target,
+approved text, delivery state) is planned. Today the trail is your
+assistant's chat record plus the command's exit state; `--yes` is an
+interlock, not proof of human approval — see the
+[security model](#security-model--read-this-first).
+
 ## Quickstart
 
 ```bash
@@ -334,6 +380,10 @@ proves `setup --apply` repairs it.
 
 ## Roadmap
 
+- **Multi-agent queue** — `watch` across all panes at once, one
+  prioritized done/waiting/error list (traffic control, above; #26).
+- **Approval audit log** — append-only record of approved sends and
+  delivery states.
 - **Status watching** — surface Rex program-status (working / waiting /
   done / failed) so the assistant can proactively report which agent needs
   attention.
