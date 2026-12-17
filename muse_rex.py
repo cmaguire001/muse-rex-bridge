@@ -847,6 +847,29 @@ _WAITING_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"^[^?]{1,120}\?\s*$",   # last line is a short question
 ))
 
+# Numbered selection menus ("Do you want to make this edit?" followed
+# by "❯ 1. Yes / 2. ... / 3. No"). One line per option, an optional
+# cursor glyph before the number. Only a menu that is the final block
+# on screen, with 2+ options numbered 1..n and the cursor on exactly
+# one of them, counts: a plain numbered list (no cursor) or a menu
+# with output after it is not the agent blocked on input.
+_MENU_OPTION_RE = re.compile(r"^\s*([❯›>▸▶➜→])?\s*(\d{1,2})[.)]\s+\S")
+
+
+def _is_selection_menu(lines: list[str]) -> bool:
+    options = []
+    for line in reversed(lines):
+        match = _MENU_OPTION_RE.match(line)
+        if not match:
+            break
+        options.append(match)
+    options.reverse()
+    numbers = [int(m.group(2)) for m in options]
+    cursors = sum(1 for m in options if m.group(1))
+    return (len(options) >= 2 and numbers == list(range(1, len(options) + 1))
+            and cursors == 1)
+
+
 # Error patterns, matched against the last lines only for the same
 # reason: an old traceback in scrollback that the agent already fixed
 # should not report "error" forever. The final lines are the agent's
@@ -876,6 +899,8 @@ def classify_screen(screen: str) -> str:
              if ln.strip()]
     tail = lines[-5:]
     if tail and any(rx.search(tail[-1]) for rx in _WAITING_RES):
+        return "waiting"
+    if _is_selection_menu(lines[-10:]):
         return "waiting"
     if any(rx.search(ln) for ln in lines[-10:] for rx in _ERROR_RES):
         return "error"

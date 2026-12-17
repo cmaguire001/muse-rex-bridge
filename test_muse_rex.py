@@ -750,6 +750,42 @@ class WatchTest(unittest.TestCase):
             self.assertEqual(muse_rex.classify_screen(screen), "waiting",
                              screen)
 
+    def test_classify_waiting_numbered_menu(self):
+        # Numbered selection menu as the final block, cursor on one
+        # option (#22).
+        for screen in (
+            "Do you want to make this edit?\n"
+            "\u276f 1. Yes\n"
+            "  2. Yes, allow all edits this session\n"
+            "  3. No, tell the agent what to do differently\n",
+            "Run this command?\n"
+            "  1. Yes\n"
+            "\u276f 2. No\n",
+            "Pick one\n> 1) keep\n  2) discard\n",
+        ):
+            self.assertEqual(muse_rex.classify_screen(screen), "waiting",
+                             screen)
+
+    def test_classify_numbered_menu_negative_controls(self):
+        for screen in (
+            # A numbered list with no cursor is just output.
+            "Plan:\n  1. Read the tests\n  2. Fix the bug\n"
+            "  3. Run the suite\n",
+            # A menu in scrollback with output after it was answered.
+            "Do you want to make this edit?\n"
+            "\u276f 1. Yes\n  2. No\n"
+            "Editing app/core.py\n",
+            # A running indicator under the menu: the agent is working.
+            "\u276f 1. Yes\n  2. No\n"
+            "\u2733 Thinking\u2026 (esc to interrupt)\n",
+            # One option is not a menu.
+            "\u276f 1. Yes\n",
+            # Two cursors is not a single selection.
+            "\u276f 1. Yes\n\u276f 2. No\n",
+        ):
+            self.assertEqual(muse_rex.classify_screen(screen), "running",
+                             screen)
+
     def test_classify_no_false_waiting_on_scrollback(self):
         # A prompt quoted in older output, with work continuing after
         # it, is not the agent blocked on input.

@@ -37,7 +37,7 @@ explicit human approval).
 
 `watch` polls a pane so nobody has to babysit it: it exits when the
 agent is **done** (output quiet), **waiting** on a prompt like
-`[y/n]`, **errored**, or on **timeout** — exit codes `0/2/3/4`, so
+`[y/n]` or a numbered selection menu (`❯ 1. Yes / 2. No`), **errored**, or on **timeout** — exit codes `0/2/3/4`, so
 scripts and assistants can branch without parsing text. Read-only,
 no approval needed. Try it in mock mode:
 `muse-rex --mock watch pandas-fix --interval 1`.
