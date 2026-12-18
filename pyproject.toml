@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61,<85"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "muse-rex-bridge"
-version = "0.7.1"
+version = "0.7.2"
 description = "Bridge Muse (or any AI assistant) to Rex terminal sessions over SSH/Tailscale"
 readme = "README.md"
 license = "MIT"
