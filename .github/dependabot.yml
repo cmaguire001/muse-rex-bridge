@@ -1,0 +1,14 @@
+# Keep the SHA-pinned actions and the build-system pin current:
+# Dependabot opens the bump PRs, a human merges them.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3

@@ -48,7 +48,14 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Callable, Optional, Sequence
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
+
+# Rex api_revision this bridge was verified against (Rex 1.0.1,
+# checked live 2026-12-17). doctor warns -- never hard-fails -- on
+# a different revision: a Rex update must not brick the bridge,
+# but a changed CLI/JSON shape is the first thing to suspect if
+# commands start misbehaving.
+TESTED_API_REVISION = 31
 
 # Rex CLI exit codes (from the official Rex docs).
 EXIT_CODE_MEANINGS = {
@@ -573,6 +580,7 @@ class RexClient:
             "server": self.server or "(local default)",
             "version": None,
             "error": None,
+            "warning": None,
             "hints": [],
         }
         if not report["binary_found"]:
@@ -602,10 +610,24 @@ class RexClient:
             report["version"] = version.get(
                 "rex_version", version.get("version"))
             rev = version.get("api_revision")
-            if report["version"] is None or not isinstance(rev, int):
+            if (report["version"] is None
+                    or not isinstance(rev, int)
+                    or isinstance(rev, bool)):
                 report["error"] = "unexpected server.version shape (not a Rex server?)"
                 return report
             report["api_revision"] = rev
+            if rev > TESTED_API_REVISION:
+                report["warning"] = (
+                    f"Rex api_revision {rev} is newer than the revision "
+                    f"this bridge was tested against "
+                    f"({TESTED_API_REVISION}); if commands misbehave, "
+                    "check for a muse-rex-bridge update")
+            elif rev < TESTED_API_REVISION:
+                report["warning"] = (
+                    f"Rex api_revision {rev} is older than the revision "
+                    f"this bridge was tested against "
+                    f"({TESTED_API_REVISION}); if commands misbehave, "
+                    "update Rex")
         else:
             report["version"] = version
         report["ok"] = True
@@ -780,6 +802,7 @@ class TmuxClient:
                 "rex_bin": self.tmux_bin, "binary_found": found,
                 "server": "(local tmux server)", "version": version or ("mock" if self.mock else None),
                 "error": None if (ok or self.mock) else "tmux not found/reachable",
+                "warning": None,
                 "hints": []}
 
     def sessions(self) -> list[dict]:
@@ -1651,6 +1674,8 @@ def _print_doctor(report: dict, as_json: bool) -> None:
         print(f"  status     : NOT READY — {report['error']}")
         for hint in report["hints"]:
             print(f"  hint       : {hint}")
+    if report.get("warning"):
+        print(f"  warning    : {report['warning']}")
 
 
 def _print_sessions(sessions: list[dict], as_json: bool, mock: bool) -> None:

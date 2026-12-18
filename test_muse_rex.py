@@ -105,6 +105,59 @@ class ExitCodeMappingTest(unittest.TestCase):
                          [[sys.executable, "api", "call", "server.version"]])
 
 
+class DoctorApiRevisionTest(unittest.TestCase):
+    """doctor warns (never hard-fails) on an untested api_revision."""
+
+    def _doctor(self, payload):
+        runner = FakeRunner(RunResult(0, json.dumps(payload), ""))
+        client = RexClient(runner=runner, rex_bin=sys.executable)
+        return client.doctor()
+
+    def _payload(self, rev):
+        return {"rex_version": "1.0.1", "platform": "windows_amd64",
+                "api_revision": rev}
+
+    def test_tested_revision_no_warning(self):
+        report = self._doctor(self._payload(muse_rex.TESTED_API_REVISION))
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["api_revision"],
+                         muse_rex.TESTED_API_REVISION)
+        self.assertIsNone(report["warning"])
+
+    def test_newer_revision_ok_with_warning(self):
+        rev = muse_rex.TESTED_API_REVISION + 1
+        report = self._doctor(self._payload(rev))
+        self.assertTrue(report["ok"])  # warn, do not brick
+        self.assertIn("newer", report["warning"])
+        self.assertIn(str(rev), report["warning"])
+
+    def test_older_revision_ok_with_warning(self):
+        rev = muse_rex.TESTED_API_REVISION - 1
+        report = self._doctor(self._payload(rev))
+        self.assertTrue(report["ok"])
+        self.assertIn("older", report["warning"])
+        self.assertIn(str(rev), report["warning"])
+
+    def test_malformed_revision_is_error(self):
+        for payload in (self._payload(True),          # bool is an int
+                        self._payload("31"),          # string, not int
+                        {"rex_version": "1.0.1"}):    # missing entirely
+            with self.subTest(payload=payload):
+                report = self._doctor(payload)
+                self.assertFalse(report["ok"])
+                self.assertIn("unexpected server.version shape",
+                              report["error"])
+
+    def test_print_doctor_surfaces_warning(self):
+        report = self._doctor(
+            self._payload(muse_rex.TESTED_API_REVISION + 1))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            muse_rex._print_doctor(report, as_json=False)
+        self.assertIn("warning", out.getvalue())
+        self.assertIn(report["warning"], out.getvalue())
+
+
 class SendGuardTest(unittest.TestCase):
     def test_send_refused_without_approval(self):
         runner = FakeRunner()
