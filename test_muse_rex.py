@@ -1290,7 +1290,18 @@ class AuditLogTest(unittest.TestCase):
             [sys.executable, "-c", holder, repo, str(self.log),
              str(ready)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(proc.kill)
+
+        def stop_holder():
+            # Kill AND join before the temp dir cleanup runs (cleanups
+            # are LIFO, and setUp registered the temp dir first):
+            # kill alone races on Windows, where deleting
+            # audit.jsonl.lock fails while the child still holds it
+            # open (Python 3.9 CI, WinError 32).
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=30)
+
+        self.addCleanup(stop_holder)
         deadline = time.monotonic() + 30
         while not ready.exists():
             if proc.poll() is not None or time.monotonic() > deadline:
