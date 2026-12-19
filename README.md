@@ -75,6 +75,12 @@ through the guard, and `watch` reported done (exit 0) — no
 ownership disruption. Transcript and honest limits:
 [docs/demo-rexpocket.md](docs/demo-rexpocket.md).
 
+### Example: a pipeline that stops to ask a question
+
+The same loop supervises any long-running terminal job. A Snakemake workflow in a Rex pane hits `Overwrite results/counts.tsv? [y/n]` at 2 a.m.; `watch` exits 2 (waiting) instead of the pipeline sitting dead until morning. Your assistant captures the exact prompt, asks you, and types only the reply you approve. If a rule fails instead, `watch` exits 3 (error) and you get the actual traceback line, not "something failed." Afterwards, `muse-rex audit` shows every send attempt — timestamp, target, outcome, and a hash of the text — so "what did my assistant type into my pipelines overnight?" has a checkable answer, without the log ever storing the text or anything from your screen.
+
+Bioinformatics, builds, data jobs — if it runs in a terminal and can stop to ask, it can be supervised the same way.
+
 ## Three jobs it's built for
 
 ### 1. Multi-agent traffic control — one queue, not four panes
