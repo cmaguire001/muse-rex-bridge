@@ -1,12 +1,19 @@
 """Tests for muse_rex.py. Run: python3 -m unittest -v"""
 
+import hashlib
 import io
+import os
 import sys
 import json
 import re
+import stat
+import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 import muse_rex
 from muse_rex import (
@@ -935,6 +942,382 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("state=waiting", out.getvalue())
 
+
+
+class AuditLogTest(unittest.TestCase):
+    """Hash-only approval audit log: fail-closed, refusals recorded."""
+
+    SECRET_TEXT = "export TOKEN=supersecretvalue"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.log = Path(self._tmp.name) / "audit.jsonl"
+
+    def _entries(self):
+        return [json.loads(line) for line in
+                self.log.read_text(encoding="utf-8").splitlines()]
+
+    def _rex(self, *step_results, **kwargs):
+        runner = FakeRunner(LS_OK, *step_results)
+        return RexClient(runner=runner, audit_log=self.log, **kwargs), runner
+
+    def test_delivered_logged_hash_only(self):
+        client, runner = self._rex(RunResult(0, "", ""), RunResult(0, "", ""))
+        state = client.send("pandas-fix", self.SECRET_TEXT, approved=True)
+        self.assertIs(state, DeliveryState.DELIVERED)
+        raw = self.log.read_text(encoding="utf-8")
+        # Negative control: raw text (and its secret) never lands on disk.
+        self.assertNotIn("supersecretvalue", raw)
+        self.assertNotIn(self.SECRET_TEXT, raw)
+        (entry,) = self._entries()
+        self.assertEqual(entry["outcome"], "delivered")
+        self.assertEqual(entry["target"], "pandas-fix")
+        self.assertEqual(entry["backend"], "rex")
+        self.assertTrue(entry["approved"])
+        self.assertEqual(entry["text_len"], len(self.SECRET_TEXT))
+        self.assertEqual(
+            entry["text_sha256"],
+            hashlib.sha256(self.SECRET_TEXT.encode("utf-8")).hexdigest())
+        self.assertTrue(entry["ts"].endswith("Z"))
+        if os.name != "nt":
+            mode = stat.S_IMODE(os.stat(self.log).st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_refused_without_yes_logged_nothing_typed(self):
+        runner = FakeRunner()
+        client = RexClient(runner=runner, audit_log=self.log)
+        with self.assertRaises(ApprovalRequired):
+            client.send("pandas-fix", self.SECRET_TEXT)
+        self.assertEqual(runner.calls, [])
+        (entry,) = self._entries()
+        self.assertEqual(entry["outcome"], "refused")
+        self.assertFalse(entry["approved"])
+        self.assertNotIn("supersecretvalue",
+                         self.log.read_text(encoding="utf-8"))
+
+    def test_refused_with_unwritable_log_still_refuses(self):
+        # Log path is a directory: recording the refusal fails, but the
+        # refusal itself (exit-2 ApprovalRequired) must not be masked.
+        runner = FakeRunner()
+        client = RexClient(runner=runner, audit_log=self._tmp.name)
+        with self.assertRaises(ApprovalRequired):
+            client.send("pandas-fix", "hello")
+        self.assertEqual(runner.calls, [])
+
+    def test_approved_unwritable_log_fail_closed_nothing_typed(self):
+        runner = FakeRunner()
+        client = RexClient(runner=runner, audit_log=self._tmp.name)
+        with self.assertRaises(muse_rex.AuditError) as ctx:
+            client.send("pandas-fix", "hello", approved=True)
+        self.assertEqual(ctx.exception.exit_code, muse_rex.EXIT_AUDIT_LOG)
+        self.assertEqual(muse_rex.EXIT_AUDIT_LOG, 6)
+        self.assertIn("nothing was typed", str(ctx.exception))
+        self.assertIn("--no-audit", str(ctx.exception))
+        self.assertEqual(runner.calls, [])  # not even session resolution
+
+    def test_partial_uncertain_not_delivered_recorded(self):
+        scenarios = [
+            ((RunResult(1, "", "boom"),), "not_delivered"),
+            ((RunResult(0, "", ""), RunResult(1, "", "boom")), "partial"),
+            ((RunResult(124, "", "timed out"),), "uncertain"),
+        ]
+        for results, outcome in scenarios:
+            with self.subTest(outcome=outcome):
+                if self.log.exists():
+                    self.log.unlink()
+                client, _runner = self._rex(*results)
+                with self.assertRaises(DeliveryError):
+                    client.send("pandas-fix", self.SECRET_TEXT,
+                                approved=True)
+                (entry,) = self._entries()
+                self.assertEqual(entry["outcome"], outcome)
+                self.assertNotIn("supersecretvalue",
+                                 self.log.read_text(encoding="utf-8"))
+
+    def test_approved_error_before_delivery_recorded(self):
+        runner = FakeRunner(RunResult(
+            0, json.dumps({"sessions": []}), ""))
+        client = RexClient(runner=runner, audit_log=self.log)
+        with self.assertRaises(RexError):
+            client.send("nope", "hello", approved=True)
+        (entry,) = self._entries()
+        self.assertEqual(entry["outcome"], "error")
+
+    def test_tmux_backend_recorded(self):
+        runner = FakeRunner(RunResult(0, "work\n", ""),
+                            RunResult(0, "", ""), RunResult(0, "", ""))
+        client = muse_rex.TmuxClient(runner=runner, audit_log=self.log)
+        client.send("work", "run the tests", approved=True)
+        (entry,) = self._entries()
+        self.assertEqual((entry["backend"], entry["outcome"]),
+                         ("tmux", "delivered"))
+
+    def test_mock_never_writes_log(self):
+        # Client level: mock flag wins even with a log path set.
+        client = muse_rex.TmuxClient(runner=FakeRunner(), mock=True,
+                                     audit_log=self.log)
+        client.send("pandas-fix", "hello", approved=True)
+        self.assertFalse(self.log.exists())
+        # CLI level: --mock send with env pointing at a temp log.
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ,
+                        {"MUSE_REX_AUDIT_LOG": str(self.log)}), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = muse_rex.main(
+                ["--mock", "send", "pandas-fix", "hello", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertFalse(self.log.exists())
+
+    def test_no_audit_flag_disables_cli_auditing(self):
+        seen = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+            def send(self, *args, **kwargs):
+                return DeliveryState.DELIVERED
+
+        out = io.StringIO()
+        with patch.dict(os.environ,
+                        {"MUSE_REX_AUDIT_LOG": str(self.log)}), \
+                patch.object(muse_rex, "RexClient", FakeClient), \
+                redirect_stdout(out):
+            code = muse_rex.main(
+                ["send", "pandas-fix", "hello", "--yes", "--no-audit"])
+            self.assertEqual(code, 0)
+            self.assertIsNone(seen["audit_log"])
+            code = muse_rex.main(
+                ["send", "pandas-fix", "hello", "--yes"])
+            self.assertEqual(code, 0)
+            self.assertEqual(Path(seen["audit_log"]), self.log)
+        self.assertFalse(self.log.exists())  # fake client typed nothing
+
+    def test_cli_audit_failure_exits_6(self):
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def send(self, *args, **kwargs):
+                raise muse_rex.AuditError("refusing to send: audit log")
+
+        err = io.StringIO()
+        with patch.object(muse_rex, "RexClient", FakeClient), \
+                redirect_stderr(err):
+            code = muse_rex.main(["send", "pandas-fix", "hi", "--yes"])
+        self.assertEqual(code, 6)
+
+    def test_outcome_append_failure_after_delivery_is_audit_error(self):
+        client, _runner = self._rex(RunResult(0, "", ""),
+                                    RunResult(0, "", ""))
+        with patch.object(muse_rex, "_append_audit",
+                          side_effect=OSError("disk full")):
+            with self.assertRaises(muse_rex.AuditError) as ctx:
+                client.send("pandas-fix", "hello", approved=True)
+        self.assertEqual(ctx.exception.exit_code, 6)
+        self.assertIn("outcome: delivered", str(ctx.exception))
+
+    def test_audit_command_missing_corrupt_limit_json(self):
+        env = {"MUSE_REX_AUDIT_LOG": str(self.log)}
+        # Missing log: friendly, exit 0, both formats.
+        out = io.StringIO()
+        with patch.dict(os.environ, env), redirect_stdout(out):
+            self.assertEqual(muse_rex.main(["audit"]), 0)
+        self.assertIn("No audit entries yet", out.getvalue())
+        # Three valid entries around two corrupt lines.
+        lines = []
+        for i in range(3):
+            lines.append(json.dumps({
+                "ts": f"2026-12-19T00:00:0{i}Z", "target": "pandas-fix",
+                "backend": "rex", "outcome": "delivered",
+                "approved": True, "text_sha256": "ab" * 32,
+                "text_len": 5}))
+        self.log.write_text(
+            lines[0] + "\nnot json\n" + lines[1] + "\n{\"nope\": 1}\n"
+            + lines[2] + "\n", encoding="utf-8")
+        entries, corrupt = muse_rex.read_audit_log(self.log)
+        self.assertEqual((len(entries), corrupt), (3, 2))
+        entries, _ = muse_rex.read_audit_log(self.log, limit=2)
+        self.assertEqual([e["ts"][-2] for e in entries], ["1", "2"])
+        # --json after the subcommand, and globally before it.
+        for argv in (["audit", "--json", "--limit", "2"],
+                     ["--json", "audit", "--limit", "2"]):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, env), redirect_stdout(out), \
+                    redirect_stderr(err):
+                self.assertEqual(muse_rex.main(argv), 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(len(payload["entries"]), 2)
+            self.assertEqual(payload["corrupt_lines"], 2)
+        # Human table reports corrupt lines without crashing.
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env), redirect_stdout(out), \
+                redirect_stderr(err):
+            self.assertEqual(muse_rex.main(["audit"]), 0)
+        self.assertIn("delivered", out.getvalue())
+        self.assertIn("2 corrupt line(s) skipped", err.getvalue())
+        # Bad limit is a usage error.
+        with patch.dict(os.environ, env), redirect_stderr(io.StringIO()):
+            self.assertEqual(muse_rex.main(["audit", "--limit", "0"]), 2)
+        # Unreadable log (path is a directory): clean error, no traceback.
+        err = io.StringIO()
+        with patch.dict(os.environ,
+                        {"MUSE_REX_AUDIT_LOG": self._tmp.name}), \
+                redirect_stderr(err):
+            self.assertEqual(muse_rex.main(["audit"]), 1)
+        self.assertIn("could not read audit log", err.getvalue())
+
+    def test_reader_rejects_wrong_types_and_sanitizes_escapes(self):
+        # The log is editable by anyone with file access: wrong-typed
+        # fields are corrupt lines (never a traceback), and ANSI/OSC
+        # escapes in any printed field must not reach the terminal.
+        good = {
+            "ts": "2026-12-19T00:00:00Z", "target": "pandas-fix",
+            "backend": "rex", "outcome": "delivered", "approved": True,
+            "text_sha256": "ab" * 32, "text_len": 5}
+        wrong_type = dict(good, text_len={"a": 1})
+        unknown_outcome = dict(good, outcome="exploded")
+        bool_len = dict(good, text_len=True)
+        escape = "\x1b]8;;https://example.invalid\x07click\x1b]8;;\x07"
+        escape_laden = dict(
+            good, ts=escape, target=escape, backend="\x1b[31mrex",
+            outcome="delivered", text_sha256=escape)
+        self.log.write_text("\n".join(json.dumps(e) for e in (
+            wrong_type, unknown_outcome, bool_len, escape_laden, good))
+            + "\n", encoding="utf-8")
+        entries, corrupt = muse_rex.read_audit_log(self.log)
+        self.assertEqual((len(entries), corrupt), (2, 3))
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ,
+                        {"MUSE_REX_AUDIT_LOG": str(self.log)}), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(muse_rex.main(["audit"]), 0)
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("example.invalid", out.getvalue())
+        self.assertIn("3 corrupt line(s) skipped", err.getvalue())
+
+    def test_non_send_commands_do_not_resolve_audit_path(self):
+        # Where home resolution fails, commands that never touch the
+        # log (and mock audit, which never reads it) must still run;
+        # only send and non-mock audit resolve the path.
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.audit_log = kwargs.get("audit_log")
+
+            def sessions(self):
+                return []
+
+        def broken_home():
+            raise muse_rex.AuditError("could not determine home directory")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(muse_rex, "default_audit_log_path",
+                          side_effect=broken_home), \
+                patch.object(muse_rex, "RexClient", FakeClient), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(muse_rex.main(["sessions"]), 0)
+            self.assertEqual(muse_rex.main(["--mock", "audit"]), 0)
+            # Non-mock audit still needs the path and fails closed.
+            self.assertEqual(muse_rex.main(["audit"]), 6)
+
+    def test_default_path_env_override_and_home(self):
+        with patch.dict(os.environ,
+                        {"MUSE_REX_AUDIT_LOG": str(self.log)}):
+            self.assertEqual(muse_rex.default_audit_log_path(), self.log)
+        # Point HOME (POSIX) and USERPROFILE (Windows) at a temp dir;
+        # clearing the env outright makes Path.home() raise on Windows,
+        # which has no passwd-database fallback.
+        env = {k: v for k, v in os.environ.items()
+               if k != "MUSE_REX_AUDIT_LOG"}
+        env["HOME"] = self._tmp.name
+        env["USERPROFILE"] = self._tmp.name
+        with patch.dict(os.environ, env, clear=True):
+            path = muse_rex.default_audit_log_path()
+        self.assertEqual(path, Path(self._tmp.name) / ".muse-rex" / "audit.jsonl")
+
+    def test_concurrent_appends_lose_nothing(self):
+        # Regression: unlocked appends on Windows silently lost
+        # entries under concurrency (5 procs x 20 lost 6 of 100);
+        # the sidecar lock must serialize writers on every platform.
+        if not sys.executable:
+            self.skipTest("no interpreter for worker processes")
+        worker = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "import muse_rex\n"
+            "log, wid, n = Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])\n"
+            "for i in range(n):\n"
+            "    muse_rex._append_audit(log, muse_rex._audit_entry(\n"
+            "        target='w%s-%d' % (wid, i), backend='rex',\n"
+            "        outcome='delivered', approved=True,\n"
+            "        text='marker-%s-%d' % (wid, i)))\n")
+        procs, per = 6, 20
+        repo = str(Path(__file__).resolve().parent)
+        workers = [subprocess.Popen(
+            [sys.executable, "-c", worker, repo, str(self.log),
+             str(w), str(per)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for w in range(procs)]
+        for w, proc in enumerate(workers):
+            _out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0,
+                             f"worker {w} failed: {err.strip()[-500:]}")
+        entries = self._entries()  # raises if any line is torn
+        self.assertEqual(len(entries), procs * per)
+        self.assertEqual(
+            {e["target"] for e in entries},
+            {f"w{w}-{i}" for w in range(procs) for i in range(per)})
+
+    def test_lock_timeout_fails_closed_without_masking_refusal(self):
+        # A wedged lock holder: outcome append times out as AuditError
+        # exit 6 naming the outcome; a refused send still surfaces as
+        # the plain refusal, never the lock error.
+        if not sys.executable:
+            self.skipTest("no interpreter for lock holder process")
+        ready = Path(self._tmp.name) / "lock-held"
+        holder = (
+            "import sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "import muse_rex\n"
+            "with muse_rex._audit_lock(Path(sys.argv[2])):\n"
+            "    Path(sys.argv[3]).write_text('held')\n"
+            "    time.sleep(30)\n")
+        repo = str(Path(__file__).resolve().parent)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder, repo, str(self.log),
+             str(ready)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            if proc.poll() is not None or time.monotonic() > deadline:
+                _out, err = proc.communicate()
+                self.fail(f"lock holder never held: {err.strip()[-500:]}")
+            time.sleep(0.02)
+        with patch.object(muse_rex, "_AUDIT_LOCK_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaises(TimeoutError):
+                muse_rex._append_audit(self.log, muse_rex._audit_entry(
+                    target="pandas-fix", backend="rex",
+                    outcome="delivered", approved=True, text="hello"))
+            with self.assertRaises(muse_rex.AuditError) as ctx:
+                muse_rex._audited_send(
+                    backend="rex", target="pandas-fix", text="hello",
+                    approved=True, audit_log=self.log, mock=False,
+                    deliver=lambda: DeliveryState.DELIVERED)
+            self.assertEqual(ctx.exception.exit_code, 6)
+            self.assertIn("outcome: delivered", str(ctx.exception))
+
+            def refuse():
+                raise ApprovalRequired("refusing to send without --yes")
+
+            with self.assertRaises(ApprovalRequired):
+                muse_rex._audited_send(
+                    backend="rex", target="pandas-fix", text="hello",
+                    approved=False, audit_log=self.log, mock=False,
+                    deliver=refuse)
 
 
 class PackagingTest(unittest.TestCase):
