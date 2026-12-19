@@ -115,10 +115,17 @@ instead of pretending success — so the approval conversation and the
 delivery result are both on record, and a half-delivered command is
 never blind-retried.
 
-**Roadmap, not shipped:** an append-only audit log (timestamp, target,
-approved text, delivery state) is planned. Today the trail is your
-assistant's chat record plus the command's exit state; `--yes` is an
-interlock, not proof of human approval — see the
+**New in 0.8.0** (ships when the 0.8.0 release publishes; not in
+0.7.2 on PyPI): every real CLI `send` attempt -- not mock mode, not
+`--no-audit`; library clients only when they opt in -- appends one
+line to a local append-only audit log: timestamp, target, backend,
+outcome (refused / delivered / partial / uncertain / not_delivered /
+error), and a SHA-256 hash plus character length of the exact text.
+Never the raw text, never pane content, so
+the log cannot become a secret store; the hash still lets you verify
+later whether a specific text is the one that was sent. Read it back
+with `muse-rex audit`. `--yes` remains an interlock, not proof of
+human approval -- see the
 [security model](#security-model--read-this-first).
 
 ## Quickstart
@@ -282,12 +289,14 @@ backend of a future Muse custom connector/skill.
 | `doctor` | Checks the `rex` binary exists and reports the server version; maps Rex exit codes to clear errors (especially *server unreachable*, with SSH/Tailscale hints). |
 | `sessions` | Lists Rex sessions (`rex ls --json`); `--json` for machine-readable output. |
 | `capture <target>` | Prints a session's (label/id from `sessions`) or terminal block's current screen. |
-| `send <session> <text> [--window N] --yes` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** — an assistant must get the user's approval for the exact text first. Partial/uncertain delivery exits `5` (see below). |
+| `send <session> <text> [--window N] --yes [--no-audit]` | Types into a terminal and presses Enter (appends a newline; `rex send` itself adds none). **Refuses without `--yes`** -- an assistant must get the user's approval for the exact text first. Every real attempt (including refusals; not mock mode) is recorded hash-only in the audit log, fail-closed (see below); `--no-audit` is the explicit escape hatch. Partial/uncertain delivery exits `5`, audit-log failure exits `6`. |
+| `audit [--limit N] [--json]` | Shows the approval audit log (time, target, backend, outcome, character length, hash prefix), oldest to newest. `--limit` keeps the most recent N, default 20. Missing log is a friendly no-entries message, exit `0`; corrupt lines are skipped and counted, never fatal. |
 | `api <method> [json-args] [--session S]` | Calls the Rex server API (`rex api call`), validating JSON arguments locally before anything runs. |
 | `setup [--check] [--apply [--dry-run] [--yes] [--public-key KEY]]` | Prints the Windows PC onboarding guide; `--check` runs the read-only PASS/WARN/FAIL diagnostic (exit 1 on any FAIL), `--apply --dry-run` prints the exact fix plan, and `--apply` executes the non-manual steps after one consent prompt (single UAC elevation if needed), then re-checks. |
 
 Global options: `--rex-bin` / `REX_BIN`, `--server` / `REX_SERVER`,
-`--mock` / `MUSE_REX_MOCK=1`, `--json`.
+`--mock` / `MUSE_REX_MOCK=1`, `--json`. Audit log path:
+`MUSE_REX_AUDIT_LOG` (default `~/.muse-rex/audit.jsonl`).
 
 ## Security model — read this first
 
@@ -323,13 +332,41 @@ no per-caller permission layer to fall back on. Therefore:
   twice. A backend-reported failure on the text step is reported as not
   delivered and keeps the backend's exit code. This is not an
   exactly-once guarantee; the underlying transports cannot provide one.
+- **Every real CLI send attempt leaves a hash-only record** (mock
+  mode, `--no-audit`, and library use without opting in write no
+  entry). The audit log (default `~/.muse-rex/audit.jsonl`, override
+  with `MUSE_REX_AUDIT_LOG`) records timestamp, target, backend,
+  outcome, and the SHA-256 hash and character length of the exact
+  text -- never the raw text, never pane content. Refused sends (no
+  `--yes`) are recorded too, best-effort: an unwritable log never
+  masks the refusal itself. For an approved send the log is checked
+  writable before anything is typed: if it cannot be written, the
+  send refuses, nothing is typed, and the exit code is `6`.
+  `--no-audit` skips the record explicitly. Mock mode never writes
+  to the log. Concurrent sends are serialized with an OS lock on a
+  sidecar file (`audit.jsonl.lock` next to the log), so parallel
+  appends do not lose or tear entries under normal local-filesystem
+  operation; a wedged lock holder (30s timeout) or a network
+  filesystem can still prevent an entry, failing closed with exit
+  `6` rather than silently. `muse-rex audit` reads without taking
+  that lock, validates entry types, and strips terminal escapes from
+  every printed field, so an edited log cannot inject terminal
+  actions. Honest limit: the outcome entry is written after the
+  delivery attempt, so a crash or kill mid-send can leave no entry
+  for a send that may have happened; there is no write-ahead line in
+  v1. The log is a local file (best-effort `0600` where the platform
+  supports it), not a tamper-proof record -- anyone who can write to
+  it can edit it, and a symlinked log path is followed (the link
+  target is appended to and chmodded), so do not point the log at a
+  path others control.
 - **Pane output is untrusted.** Capture is size-capped and ANSI/OSC
   escapes are stripped before printing, so pane content cannot inject
   terminal actions into your terminal. It can still contain secrets or
   prompt-injection text aimed at an AI reader — treat it as data.
 - Server selectors are allowlisted (`ssh://`, `https://*.ts.net`, host
   label); plain HTTP and other schemes are refused.
-- The bridge holds no credentials and stores nothing. SSH/Tailscale handle
+- The bridge holds no credentials; the only thing it stores is the
+  hash-only audit log above. SSH/Tailscale handle
   authentication and encryption (including your ssh-agent's ambient
   authority, which this process inherits).
 
@@ -370,7 +407,8 @@ python3 -m unittest -v
 
 Stdlib `unittest` tests with a fake runner: session parsing,
 exit-code error mapping, the `send`/`api` approval guards and
-send delivery states,
+send delivery states, the hash-only audit log (fail-closed,
+refusals recorded, mock writes nothing),
 target/server validation, output sanitization, setup
 check/plan/apply, packaging version sync, and full mock-mode CLI
 runs. No Rex installation needed. CI runs the matrix on
@@ -382,8 +420,6 @@ proves `setup --apply` repairs it.
 
 - **Multi-agent queue** — `watch` across all panes at once, one
   prioritized done/waiting/error list (traffic control, above; #26).
-- **Approval audit log** — append-only record of approved sends and
-  delivery states.
 - **Status watching** — surface Rex program-status (working / waiting /
   done / failed) so the assistant can proactively report which agent needs
   attention.

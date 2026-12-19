@@ -9,7 +9,8 @@ assistant such as Muse can:
 * list sessions (``sessions``),
 * read a terminal pane's screen (``capture``),
 * watch a pane until the agent is done, waiting, or errored (``watch``),
-* type into a terminal *only with explicit approval* (``send --yes``), and
+* type into a terminal *only with explicit approval* (``send --yes``),
+  recording each attempt in a local hash-only audit log (``audit``), and
 * call the Rex server API as JSON (``api``).
 
 Design notes
@@ -37,6 +38,7 @@ the port. Sending input to a terminal additionally requires an explicit
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -44,11 +46,14 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Callable, Optional, Sequence
+from pathlib import Path
+from typing import Callable, Iterator, Optional, Sequence, Union
 
-__version__ = "0.7.2"
+__version__ = "0.8.0"
 
 # Rex api_revision this bridge was verified against (Rex 1.0.1,
 # checked live 2026-12-17). doctor warns -- never hard-fails -- on
@@ -170,6 +175,350 @@ class DeliveryError(RexError):
                      if state is DeliveryState.NOT_DELIVERED
                      else EXIT_PARTIAL_DELIVERY)
         super().__init__(message, exit_code=exit_code)
+
+
+# ---------------------------------------------------------------------------
+# Approval audit log
+# ---------------------------------------------------------------------------
+#
+# Every real CLI `send` attempt (not mock, not --no-audit; library
+# clients only when they opt in) appends one JSON line to a local
+# append-only log, including sends refused for missing --yes: the
+# refusals are what prove the gate was exercised. Entries carry a
+# SHA-256 hash and length of the exact text, never the raw text and
+# never pane content, so a secret typed into a pane is not copied to
+# disk in plain form. The
+# hash lets the owner verify later that a specific text is (or is not)
+# the one that was sent, without the log itself becoming a secret store.
+#
+# Ordering / crash semantics, stated honestly: for an approved send the
+# log is checked writable BEFORE anything is typed (fail-closed: no
+# record possible, no typing), and the single outcome entry is written
+# AFTER the delivery attempt. A crash or kill between typing and that
+# append therefore leaves no entry for a send that may have happened;
+# there is no write-ahead "attempted" line in v1. If the outcome append
+# itself fails after delivery, the send is reported as an audit failure
+# (exit 6) naming the delivery outcome, never as plain success.
+#
+# Concurrent appends are serialized with an OS lock on a sidecar file
+# (<log>.lock), never on the log itself: Windows byte-range locks are
+# mandatory, so locking the log would deny `muse-rex audit` readers
+# while a writer holds it (and vice versa). Writers lock the sidecar;
+# readers take no lock and can at worst skip a still-in-flight final
+# line as corrupt. The sidecar file remaining on disk means nothing --
+# the lock is held by the OS per open handle and released on close or
+# process death, so a leftover .lock file is not a stale lock.
+
+# Distinct CLI exit code for audit-log failure: an approved send refused
+# because the log is unwritable (nothing typed), or a delivery whose
+# outcome entry could not be written. Distinct from 5 (partial/uncertain
+# delivery) so scripts can tell "fix the log path" from "capture pane".
+EXIT_AUDIT_LOG = 6
+
+AUDIT_LOG_ENV_VAR = "MUSE_REX_AUDIT_LOG"
+
+_AUDIT_OUTCOMES = {
+    DeliveryState.DELIVERED: "delivered",
+    DeliveryState.TEXT_DELIVERED: "partial",
+    DeliveryState.UNCERTAIN: "uncertain",
+    DeliveryState.NOT_DELIVERED: "not_delivered",
+}
+
+
+class AuditError(RexError):
+    """The audit log could not be written; see EXIT_AUDIT_LOG."""
+
+    def __init__(self, message: str):
+        super().__init__(message, exit_code=EXIT_AUDIT_LOG)
+
+
+def default_audit_log_path() -> Path:
+    """Audit log path: $MUSE_REX_AUDIT_LOG or ~/.muse-rex/audit.jsonl."""
+    override = os.environ.get(AUDIT_LOG_ENV_VAR, "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        home = Path.home()
+    except RuntimeError as exc:
+        # No HOME/USERPROFILE (seen on Windows with a stripped env):
+        # fail closed with the audit exit code, not a traceback.
+        raise AuditError(
+            "could not determine home directory for the audit log; "
+            f"set {AUDIT_LOG_ENV_VAR} to an explicit path") from exc
+    return home / ".muse-rex" / "audit.jsonl"
+
+
+def _audit_entry(*, target: str, backend: str, outcome: str,
+                 approved: bool, text: str) -> dict:
+    return {
+        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "target": target,
+        "backend": backend,
+        "outcome": outcome,
+        "approved": approved,
+        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "text_len": len(text),
+    }
+
+
+def _ensure_audit_parent(path: Path) -> None:
+    parent = path.parent
+    created = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if created:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass  # best effort; Windows ACLs are not POSIX modes
+
+
+# How long an append waits for the sidecar lock before giving up.
+# Appends are one small write + fsync, so contention clears in
+# milliseconds; 30s only trips on a wedged holder, and the timeout
+# surfaces through the same fail-closed paths as any append failure.
+_AUDIT_LOCK_TIMEOUT_SECONDS = 30.0
+
+
+def _audit_lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+@contextmanager
+def _audit_lock(path: Path) -> Iterator[None]:
+    """Hold the sidecar lock serializing appends to ``path``.
+
+    Non-blocking lock + bounded retry on both platforms: plain
+    blocking msvcrt LK_LOCK times out internally under contention
+    (Errno 36, entries lost), and a blocking flock could wait forever
+    on a wedged holder. Raises OSError (TimeoutError on deadline);
+    callers decide policy.
+    """
+    _ensure_audit_parent(path)
+    fd = os.open(_audit_lock_path(path),
+                 os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        deadline = time.monotonic() + _AUDIT_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for audit log lock "
+                        f"{_audit_lock_path(path)}")
+                # Small pid-jittered sleep so waiters don't thunder.
+                time.sleep(0.005 + (os.getpid() % 7) * 0.002)
+        try:
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass  # close below releases the lock regardless
+    finally:
+        os.close(fd)
+
+
+def _preflight_audit_log(path: Path) -> None:
+    """Prove the log is appendable before anything is typed.
+
+    Checks exactly what _append_audit needs -- log openable for
+    append and sidecar lock file creatable -- without taking the
+    lock: contention is transient and the append itself retries, so
+    preflight must not block (or fail) on another writer's momentary
+    hold. A lock timeout at append time still fails closed via
+    _append_audit_outcome.
+    """
+    try:
+        _ensure_audit_parent(path)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_BINARY", 0), 0o600)
+        os.close(fd)
+        fd = os.open(_audit_lock_path(path),
+                     os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+                     0o600)
+        os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass  # best effort, as above
+    except OSError as exc:
+        raise AuditError(
+            f"refusing to send: audit log {path} is not writable "
+            f"({exc.strerror or exc}); nothing was typed. Fix the path "
+            f"or permissions, point {AUDIT_LOG_ENV_VAR} elsewhere, or "
+            "re-run with --no-audit to send without an audit record."
+        ) from exc
+
+
+def _append_audit(path: Path, entry: dict) -> None:
+    """Append one JSON line under the sidecar lock.
+
+    Windows text-mode append does not make seek-to-end + write atomic
+    across processes, so unlocked concurrent appends silently lose
+    entries there; the lock serializes writers. Raises OSError
+    (including lock TimeoutError); callers decide policy.
+    """
+    data = (json.dumps(entry) + "\n").encode("utf-8")
+    with _audit_lock(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass  # best effort, as above
+
+
+def _append_audit_outcome(path: Path, entry: dict,
+                          original: Optional[BaseException] = None) -> None:
+    """Append an outcome entry, converting failure to AuditError.
+
+    The delivery already happened (or may have), so the error names the
+    outcome and preserves the original delivery message instead of
+    reporting plain success or losing the do-not-retry guidance.
+    """
+    try:
+        _append_audit(path, entry)
+    except OSError as exc:
+        message = (
+            f"audit log write failed after send "
+            f"(outcome: {entry['outcome']}): {path} "
+            f"({exc.strerror or exc}). The send itself was not undone; "
+            "capture the pane to see the current state before retrying "
+            "anything.")
+        if original is not None:
+            message += f"\nOriginal result: {original}"
+        raise AuditError(message) from exc
+
+
+def _audited_send(*, backend: str, target: str, text: str, approved: bool,
+                  audit_log: Optional[Union[str, Path]], mock: bool,
+                  deliver: Callable[[], DeliveryState]) -> DeliveryState:
+    """Run one send attempt under the audit policy (see section header).
+
+    ``audit_log=None`` (library use without opting in, CLI --no-audit)
+    and mock mode never touch the log.
+    """
+    if mock or audit_log is None:
+        return deliver()
+    path = Path(audit_log).expanduser()
+    if not approved:
+        # The guard refuses before anything runs. Record the refusal
+        # best-effort: an unwritable log must not mask or replace the
+        # refusal itself.
+        try:
+            return deliver()
+        except ApprovalRequired:
+            try:
+                _append_audit(path, _audit_entry(
+                    target=target, backend=backend, outcome="refused",
+                    approved=False, text=text))
+            except OSError:
+                pass
+            raise
+    _preflight_audit_log(path)  # fail-closed: raises before typing
+    try:
+        state = deliver()
+    except DeliveryError as exc:
+        _append_audit_outcome(path, _audit_entry(
+            target=target, backend=backend,
+            outcome=_AUDIT_OUTCOMES[exc.state], approved=True, text=text),
+            original=exc)
+        raise
+    except RexError as exc:
+        # Approved attempt that failed before delivery (validation,
+        # unknown/ambiguous session, backend unreachable on resolve).
+        _append_audit_outcome(path, _audit_entry(
+            target=target, backend=backend, outcome="error",
+            approved=True, text=text), original=exc)
+        raise
+    _append_audit_outcome(path, _audit_entry(
+        target=target, backend=backend, outcome="delivered",
+        approved=True, text=text))
+    return state
+
+
+_AUDIT_KNOWN_OUTCOMES = frozenset(_AUDIT_OUTCOMES.values()) | {
+    "refused", "error"}
+
+
+def _is_audit_entry(entry: object) -> bool:
+    """True only for entry-shaped objects with correctly typed fields.
+
+    The log is a local file anyone with write access can edit, so the
+    reader must not trust it: a wrong-typed field (e.g. text_len as
+    an object) is a corrupt line, not a traceback, and an unknown
+    outcome is not something this version wrote.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if not all(isinstance(entry.get(key), str) for key in
+               ("ts", "target", "backend", "outcome", "text_sha256")):
+        return False
+    if entry["outcome"] not in _AUDIT_KNOWN_OUTCOMES:
+        return False
+    text_len = entry.get("text_len")
+    # bool is an int subclass; True is not a length.
+    if not isinstance(text_len, int) or isinstance(text_len, bool) \
+            or text_len < 0:
+        return False
+    if "approved" in entry and not isinstance(entry["approved"], bool):
+        return False
+    return True
+
+
+def read_audit_log(path: Path,
+                   limit: Optional[int] = None) -> tuple[list[dict], int]:
+    """Return (entries, corrupt_line_count); missing log is ([], 0).
+
+    Corrupt lines (unparseable, or not a correctly typed entry) are
+    skipped and counted, never fatal: one bad line must not hide the
+    rest of the trail. ``limit`` keeps the most recent N, in order.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return [], 0
+    except OSError as exc:
+        raise RexError(
+            f"could not read audit log {path}: {exc.strerror or exc}"
+        ) from exc
+    entries: list[dict] = []
+    corrupt = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            corrupt += 1
+            continue
+        if not _is_audit_entry(entry):
+            corrupt += 1
+            continue
+        entries.append(entry)
+    if limit is not None:
+        entries = entries[-limit:] if limit > 0 else []
+    return entries, corrupt
 
 
 def _is_anonymous_http(server: Optional[str]) -> bool:
@@ -508,12 +857,19 @@ class RexClient:
     mock:
         When true, binary-presence checks are skipped and output is
         labelled as mock data. Pair with ``MockRunner``.
+    audit_log:
+        Path of the hash-only approval audit log for ``send`` attempts
+        (see the audit-log section). ``None`` disables auditing, which
+        is the library default; the CLI passes
+        :func:`default_audit_log_path` unless ``--mock``/``--no-audit``.
+        Mock mode never writes to the log even when a path is set.
     """
 
     rex_bin: str = "rex"
     server: Optional[str] = None
     runner: Runner = field(default=subprocess_runner)
     mock: bool = False
+    audit_log: Optional[Union[str, Path]] = None
 
     def __post_init__(self) -> None:
         _validate_server(self.server)
@@ -689,8 +1045,20 @@ class RexClient:
         Returns DeliveryState.DELIVERED when both steps succeed. Any
         failure raises DeliveryError carrying how far delivery got
         (see DeliveryState); partial/uncertain delivery must never be
-        blind-retried.
+        blind-retried. When ``audit_log`` is set, the attempt (including
+        an approval refusal) is recorded hash-only, fail-closed.
         """
+        return _audited_send(
+            backend="rex", target=session, text=text, approved=approved,
+            audit_log=self.audit_log, mock=self.mock,
+            deliver=lambda: self._send_once(
+                session, text, window, approved=approved,
+                multiline=multiline))
+
+    def _send_once(self, session: str, text: str,
+                   window: Optional[int] = None, *,
+                   approved: bool = False,
+                   multiline: bool = False) -> DeliveryState:
         _validate_send(session, text, window,
                        approved=approved, multiline=multiline)
         # Verify the exact target exists before typing into anything:
@@ -771,10 +1139,13 @@ class TmuxClient:
     """
 
     def __init__(self, tmux_bin: str = "tmux", runner: Runner = subprocess_runner,
-                 mock: bool = False):
+                 mock: bool = False,
+                 audit_log: Optional[Union[str, Path]] = None):
         self.tmux_bin = tmux_bin
         self.runner = runner
         self.mock = mock
+        # Same audit policy as RexClient.audit_log; None disables.
+        self.audit_log = audit_log
         self._mock_captures = 0
 
     def _run(self, *args: str) -> RunResult:
@@ -830,8 +1201,20 @@ class TmuxClient:
 
         Same guard and delivery-state semantics as RexClient.send:
         returns DeliveryState.DELIVERED, or raises DeliveryError
-        carrying how far delivery got.
+        carrying how far delivery got. Audited hash-only when
+        ``audit_log`` is set, fail-closed.
         """
+        return _audited_send(
+            backend="tmux", target=session, text=text, approved=approved,
+            audit_log=self.audit_log, mock=self.mock,
+            deliver=lambda: self._send_once(
+                session, text, window, approved=approved,
+                multiline=multiline))
+
+    def _send_once(self, session: str, text: str,
+                   window: Optional[int] = None, *,
+                   approved: bool = False,
+                   multiline: bool = False) -> DeliveryState:
         _validate_send(session, text, window,
                        approved=approved, multiline=multiline)
         if session not in [s["label"] for s in self.sessions()]:
@@ -1621,6 +2004,21 @@ def build_parser() -> argparse.ArgumentParser:
                         help="explicit approval to send this input")
     p_send.add_argument("--multiline", action="store_true",
                         help="allow multiline text (each line executes)")
+    p_send.add_argument("--no-audit", action="store_true",
+                        help="send without writing the hash-only audit "
+                             "log entry (default: fail-closed auditing "
+                             "to ~/.muse-rex/audit.jsonl, env: "
+                             "MUSE_REX_AUDIT_LOG)")
+
+    p_audit = sub.add_parser(
+        "audit", help="show the approval audit log (hash-only send record)")
+    p_audit.add_argument("--limit", type=int, default=20,
+                         help="most recent N entries (default: 20)")
+    # Also accept --json after the subcommand, not only globally before
+    # it; SUPPRESS keeps the global value when not repeated here.
+    p_audit.add_argument("--json", action="store_true",
+                         default=argparse.SUPPRESS,
+                         help="emit machine-readable JSON")
 
     p_api = sub.add_parser("api", help="call a Rex server API method")
     p_api.add_argument("method", help="e.g. server.version, session.view")
@@ -1693,6 +2091,37 @@ def _print_sessions(sessions: list[dict], as_json: bool, mock: bool) -> None:
         print(f"  {label:<24} {s.get('session_id', '?')}")
 
 
+def _print_audit(entries: list[dict], corrupt: int, path: Path,
+                 as_json: bool, mock: bool) -> None:
+    if as_json:
+        print(json.dumps(
+            {"path": str(path), "mock": mock, "entries": entries,
+             "corrupt_lines": corrupt}, indent=2))
+        return
+    if mock:
+        print("(mock mode -- the real audit log is not read or written)")
+        return
+    # Every printed field is sanitized, not just target: the log is
+    # editable by anyone with file access, and this repo treats
+    # terminal output as untrusted (ANSI/OSC injection).
+    shown_path = sanitize_terminal(str(path))
+    if not entries:
+        print(f"No audit entries yet (log: {shown_path}).")
+    else:
+        print(f"{'time (UTC)':<22} {'target':<20} {'backend':<8} "
+              f"{'outcome':<14} {'len':>6}  sha256")
+        for entry in entries:
+            print(f"{sanitize_terminal(str(entry['ts'])):<22} "
+                  f"{sanitize_terminal(str(entry['target'])):<20} "
+                  f"{sanitize_terminal(str(entry['backend'])):<8} "
+                  f"{sanitize_terminal(str(entry['outcome'])):<14} "
+                  f"{entry['text_len']:>6}  "
+                  f"{sanitize_terminal(str(entry['text_sha256'])[:12])}...")
+    if corrupt:
+        print(f"({corrupt} corrupt line(s) skipped in {shown_path})",
+              file=sys.stderr)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     runner: Runner = MockRunner() if args.mock else subprocess_runner
@@ -1700,10 +2129,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("(mock mode — no Rex server contacted; nothing is really sent)",
               file=sys.stderr)
     try:
-        client = (TmuxClient(runner=runner, mock=args.mock)
+        # Auditing is on for real CLI sends, fail-closed; mock mode and
+        # --no-audit are the only ways a send writes no entry. Resolve
+        # the path lazily, only for send: where home resolution fails,
+        # unrelated commands (doctor/sessions/capture/setup/...) must
+        # not break over a log they never touch.
+        audit_log = (default_audit_log_path()
+                     if args.command == "send" and not args.mock
+                     and not getattr(args, "no_audit", False) else None)
+        client = (TmuxClient(runner=runner, mock=args.mock,
+                             audit_log=audit_log)
                   if args.backend == "tmux" else RexClient(
                       rex_bin=args.rex_bin, server=args.server,
-                      runner=runner, mock=args.mock))
+                      runner=runner, mock=args.mock, audit_log=audit_log))
         if args.command == "setup":
             if args.check and args.apply:
                 print("error: --check and --apply are mutually exclusive",
@@ -1821,6 +2259,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(format_setup_checks(checks))
             return 1 if any(c.status == "FAIL" for c in checks) else 0
+        if args.command == "audit":
+            if args.limit < 1:
+                print("error: --limit must be >= 1", file=sys.stderr)
+                return 2
+            # Mock audit never reads the real log, so it must not
+            # resolve (or fail on) the real path either; the literal
+            # below is display-only in mock output.
+            path = (Path("~/.muse-rex/audit.jsonl") if args.mock
+                    else default_audit_log_path())
+            entries, corrupt = (([], 0) if args.mock else
+                                read_audit_log(path, limit=args.limit))
+            _print_audit(entries, corrupt, path, args.json, args.mock)
+            return 0
         if args.command == "doctor":
             report = client.doctor()
             _print_doctor(report, args.json)
