@@ -405,6 +405,12 @@ no per-caller permission layer to fall back on. Therefore:
 If `doctor` reports *server unreachable*, it prints the SSH/Tailscale
 checklist. Do not "fix" reachability by exposing the server over plain HTTP.
 
+> **Windows note:** a command that works in an interactive Rex pane can
+> still fail over SSH if Windows Application Control blocks a native DLL
+> (seen with JAX). That is Windows session policy, not a bridge or Rex
+> bug -- run native-heavy commands in the interactive pane, or adjust
+> the policy, rather than debugging the bridge.
+
 ## Tests
 
 ```bash
