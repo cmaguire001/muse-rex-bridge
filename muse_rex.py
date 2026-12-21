@@ -1997,7 +1997,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_send = sub.add_parser(
         "send", help="type text into a session (requires --yes approval)")
     p_send.add_argument("session", help="session id or label")
-    p_send.add_argument("text", nargs="+", help="text to type")
+    p_send.add_argument("text", nargs="*", help="text to type")
+    p_send.add_argument("--from-file", metavar="PATH", default=None,
+                        help="read exact text from a UTF-8 file instead "
+                             "of the command line ('-' for stdin); "
+                             "avoids shell quoting mangling double "
+                             "quotes and $ variables")
     p_send.add_argument("--window", type=int, default=None,
                         help="window (tab) number within the session")
     p_send.add_argument("--yes", action="store_true",
@@ -2310,7 +2315,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  last line: {result['last_line']}")
             return WATCH_EXIT_CODES[result["state"]]
         if args.command == "send":
-            text = " ".join(args.text)
+            if bool(args.text) == bool(args.from_file):
+                print("error: send needs exactly one of text or "
+                      "--from-file", file=sys.stderr)
+                return 2
+            if args.from_file:
+                try:
+                    # utf-8-sig strips a BOM (PowerShell 5.1 writes
+                    # one with -Encoding utf8) and is identical
+                    # otherwise; stdin is decoded explicitly so a
+                    # cp1252 locale cannot mangle non-ASCII.
+                    raw = (sys.stdin.buffer.read().decode("utf-8-sig")
+                           if args.from_file == "-"
+                           else Path(args.from_file).read_text(
+                               encoding="utf-8-sig"))
+                except (OSError, UnicodeDecodeError) as exc:
+                    print(f"error: --from-file: {exc}", file=sys.stderr)
+                    return 2
+                # One trailing newline is the file terminator, not
+                # part of the command; interior newlines still need
+                # --multiline via the normal send validation.
+                text = raw[:-1] if raw.endswith("\n") else raw
+                if text.endswith("\r"):
+                    text = text[:-1]
+            else:
+                text = " ".join(args.text)
             client.send(args.session, text, window=args.window, approved=args.yes, multiline=args.multiline)
             print(f"sent to session {args.session!r}"
                   + (" (mock)" if args.mock else ""))
