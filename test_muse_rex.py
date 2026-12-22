@@ -1331,6 +1331,36 @@ class AuditLogTest(unittest.TestCase):
                     deliver=refuse)
 
 
+class UnicodeCaptureTest(unittest.TestCase):
+    """Windows cp1252 stdout must not crash capture (issue #37)."""
+
+    def _run_capture(self, *extra):
+        script = (
+            "import sys, muse_rex\n"
+            "muse_rex.RexClient.capture = lambda self, target: "
+            "'build \\u2192 done \\u00b7 ok\\n'\n"
+            "sys.exit(muse_rex.main([*sys.argv[1:], 'capture', 'pane']))\n"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        return subprocess.run(
+            [sys.executable, "-c", script, *extra],
+            capture_output=True, env=env,
+            cwd=str(Path(__file__).parent), timeout=30)
+
+    def test_capture_unicode_pane_under_cp1252_stdout(self):
+        proc = self._run_capture()
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        out = proc.stdout.decode("utf-8")
+        self.assertIn("\u2192", out)
+        self.assertIn("\u00b7", out)
+
+    def test_capture_json_unicode_pane_under_cp1252_stdout(self):
+        proc = self._run_capture("--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        payload = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("\u2192", payload["screen"])
+
+
 class PackagingTest(unittest.TestCase):
     def test_pyproject_version_matches_module_version(self):
         # A drift here means pip serves a stale cached build under an

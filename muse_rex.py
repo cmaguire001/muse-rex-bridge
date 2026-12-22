@@ -2122,7 +2122,22 @@ def _print_audit(entries: list[dict], corrupt: int, path: Path,
               file=sys.stderr)
 
 
+def _harden_stdio() -> None:
+    """Pane text is unicode; Windows cp1252 stdout crashes on it.
+
+    UTF-8 (not errors="replace" alone) so captured text is preserved
+    exactly instead of silently mangled. Guarded for replaced or
+    closed streams under tests/embedding.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _harden_stdio()
     args = build_parser().parse_args(argv)
     runner: Runner = MockRunner() if args.mock else subprocess_runner
     if args.mock:
