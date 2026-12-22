@@ -721,8 +721,13 @@ def tail_lines(text: str, n: int) -> str:
 
     A trailing newline terminates the final line rather than adding
     an empty one, so ``tail_lines("a\\nb\\n", 1)`` is ``"b\\n"``.
-    Fewer than *n* lines returns *text* unchanged.
+    Fewer than *n* lines returns *text* unchanged. *n* must be a
+    positive int: ``lines[-0:]`` would return the whole text and
+    negative counts slice unexpectedly, so guard here rather than
+    relying on every caller validating first.
     """
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"tail_lines n must be a positive int, got {n!r}")
     if not text:
         return text
     # Split on \n only: str.splitlines also breaks on \f, \v and
@@ -1246,6 +1251,11 @@ class TmuxClient:
         if self.mock:
             screen = _mock_watch_screen(self._mock_captures)
             self._mock_captures += 1
+            # No tail: return the fixture byte-identical, as before
+            # --tail existed. Capping here would make that guarantee
+            # depend on fixture size instead of structure.
+            if tail is None:
+                return screen
             return _tail_and_cap(screen, tail)
         return _tail_and_cap(
             self._run("capture-pane", "-p", "-t", target).stdout, tail)

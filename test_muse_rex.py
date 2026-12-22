@@ -612,6 +612,31 @@ class CaptureTailTest(unittest.TestCase):
                  "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]), 0)
         self.assertIsNone(json.loads(out.getvalue())["tail"])
 
+    def test_tail_lines_rejects_non_positive_n(self):
+        # Helper must guard itself, not rely on callers validating:
+        # lines[-0:] is the whole text, negatives slice unexpectedly.
+        for bad in (0, -1, -100):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                muse_rex.tail_lines("a\nb\nc\n", bad)
+
+    def test_tmux_mock_no_tail_byte_identical_even_huge(self):
+        # Pre-tail mock returned the screen directly (uncapped); the
+        # no-flag path must stay byte-identical structurally, not
+        # only because fixtures are below MAX_CAPTURE_BYTES.
+        huge = "".join(f"line {i}\n" for i in range(40000))
+        self.assertGreater(len(huge), muse_rex.MAX_CAPTURE_BYTES)
+        original = muse_rex.MOCK_WATCH_SCREENS
+        muse_rex.MOCK_WATCH_SCREENS = (huge,)
+        try:
+            mock = muse_rex.TmuxClient(runner=FakeRunner(), mock=True)
+            self.assertEqual(mock.capture("pandas-fix"), huge)
+            mock = muse_rex.TmuxClient(runner=FakeRunner(), mock=True)
+            self.assertEqual(
+                mock.capture("pandas-fix", tail=2),
+                "line 39998\nline 39999\n")
+        finally:
+            muse_rex.MOCK_WATCH_SCREENS = original
+
 
 class SetupGuideTest(unittest.TestCase):
     def test_windows_guide_key_only_no_port_forward(self):
