@@ -194,6 +194,81 @@ class SendGuardTest(unittest.TestCase):
         client.send("pandas-fix", "run the tests\n", approved=True)
         self.assertEqual(runner.calls[-2][-1], "run the tests")
 
+    def test_cli_send_from_file_preserves_quotes_and_dollars(self):
+        # Shell layers (SSH -> PowerShell) mangle double quotes and
+        # $ variables before argv reaches the bridge; --from-file
+        # must deliver the file bytes exactly.
+        text = 'echo "hello $HOME" and \'single\''
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cmd.txt"
+            path.write_text(text + "\n", encoding="utf-8")
+            sent = {}
+            def fake_send(self, session, body, **kw):
+                sent.update(session=session, body=body, kw=kw)
+            with patch.object(RexClient, "send", fake_send), \
+                    redirect_stdout(io.StringIO()):
+                code = muse_rex.main(
+                    ["--mock", "send", "pandas-fix",
+                     "--from-file", str(path), "--yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sent["body"], text)
+        self.assertTrue(sent["kw"]["approved"])
+
+    def test_cli_send_from_file_strips_utf8_bom(self):
+        # PowerShell 5.1 Set-Content -Encoding utf8 writes a BOM;
+        # it must not be typed into the pane.
+        text = 'echo "hi"'
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cmd.txt"
+            path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8") + b"\n")
+            sent = {}
+            def fake_send(self, session, body, **kw):
+                sent.update(body=body)
+            with patch.object(RexClient, "send", fake_send), \
+                    redirect_stdout(io.StringIO()):
+                code = muse_rex.main(
+                    ["--mock", "send", "pandas-fix",
+                     "--from-file", str(path), "--yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sent["body"], text)
+
+    def test_cli_send_from_stdin_decodes_utf8(self):
+        # Stdin must decode as UTF-8 explicitly, not the locale
+        # encoding (cp1252 on Windows would mangle non-ASCII).
+        text = 'echo "caf\u00e9 \u2014 ok"'
+        stdin = io.TextIOWrapper(
+            io.BytesIO(text.encode("utf-8") + b"\n"),
+            encoding="cp1252")
+        sent = {}
+        def fake_send(self, session, body, **kw):
+            sent.update(body=body)
+        with patch.object(RexClient, "send", fake_send), \
+                patch.object(sys, "stdin", stdin), \
+                redirect_stdout(io.StringIO()):
+            code = muse_rex.main(
+                ["--mock", "send", "pandas-fix",
+                 "--from-file", "-", "--yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sent["body"], text)
+
+    def test_cli_send_text_and_from_file_are_exclusive(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = muse_rex.main(
+                ["--mock", "send", "pandas-fix", "hello",
+                 "--from-file", "x.txt", "--yes"])
+        self.assertEqual(code, 2)
+        self.assertIn("exactly one", err.getvalue())
+
+    def test_cli_send_from_missing_file_exits_2(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = muse_rex.main(
+                ["--mock", "send", "pandas-fix",
+                 "--from-file", "/nonexistent/cmd.txt", "--yes"])
+        self.assertEqual(code, 2)
+        self.assertIn("--from-file", err.getvalue())
+
     def test_cli_send_without_yes_exits_2(self):
         err = io.StringIO()
         with redirect_stderr(err):
