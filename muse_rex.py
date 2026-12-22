@@ -53,7 +53,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Sequence, Union
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 # Rex api_revision this bridge was verified against (Rex 1.0.1,
 # checked live 2026-12-17). doctor warns -- never hard-fails -- on
