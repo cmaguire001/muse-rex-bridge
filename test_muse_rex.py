@@ -509,6 +509,110 @@ class Hardening2Test(unittest.TestCase):
             RexClient(runner=runner).sessions()
 
 
+class CaptureTailTest(unittest.TestCase):
+    def test_tail_lines_edges(self):
+        self.assertEqual(muse_rex.tail_lines("a\nb\nc\n", 2), "b\nc\n")
+        self.assertEqual(muse_rex.tail_lines("a\nb\nc", 2), "b\nc")
+        self.assertEqual(muse_rex.tail_lines("a\nb\n", 5), "a\nb\n")
+        self.assertEqual(muse_rex.tail_lines("", 3), "")
+        self.assertEqual(muse_rex.tail_lines("only", 1), "only")
+        self.assertEqual(muse_rex.tail_lines("a\r\nb\r\nc\r\n", 2),
+                         "b\r\nc\r\n")
+        # A trailing newline terminates the last line; it is not an
+        # extra empty line eating one of the requested lines.
+        self.assertEqual(muse_rex.tail_lines("a\nb\n\n", 2), "b\n\n")
+        # Only \n separates screen lines: form feed / vertical tab
+        # inside a line must not eat a requested line.
+        self.assertEqual(muse_rex.tail_lines("a\fb\x0bc\nc\n", 2),
+                         "a\fb\x0bc\nc\n")
+
+    def test_tail_validation_rejected_before_backend(self):
+        for bad in (0, -1, 10001, True, 2.5, "2"):
+            runner = FakeRunner()
+            with self.assertRaises(RexError, msg=repr(bad)) as ctx:
+                RexClient(runner=runner).capture("block:x", tail=bad)
+            self.assertEqual(ctx.exception.exit_code, 2, repr(bad))
+            self.assertEqual(runner.calls, [], repr(bad))
+
+    def test_rex_tail_slices_before_cap_keeps_newest(self):
+        huge = "".join(f"line {i}\n" for i in range(40000))
+        self.assertGreater(len(huge), muse_rex.MAX_CAPTURE_BYTES)
+        runner = FakeRunner(RunResult(0, huge, ""))
+        screen = RexClient(runner=runner).capture("block:x", tail=5)
+        self.assertEqual(
+            screen, "".join(f"line {i}\n" for i in range(39995, 40000)))
+        self.assertNotIn("truncated", screen)
+
+    def test_huge_tail_still_capped_with_marker(self):
+        huge = ("x" * 1000 + "\n") * 400
+        runner = FakeRunner(RunResult(0, huge, ""))
+        screen = RexClient(runner=runner).capture("block:x", tail=400)
+        self.assertIn("truncated", screen)
+        self.assertLess(len(screen), 270000)
+
+    def test_tmux_tail_and_mock_tail(self):
+        def runner(argv):
+            if "list-sessions" in argv:
+                return RunResult(0, "work\n", "")
+            return RunResult(0, "a\nb\nc\nd\n", "")
+        client = muse_rex.TmuxClient(runner=runner)
+        self.assertEqual(client.capture("work", tail=2), "c\nd\n")
+        mock = muse_rex.TmuxClient(runner=FakeRunner(), mock=True)
+        self.assertEqual(
+            mock.capture("pandas-fix", tail=1),
+            "agent: fix verified; ready for review when you are.\n")
+
+    def test_cli_tail_json_and_invalid(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(muse_rex.main(
+                ["--mock", "capture",
+                 "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                 "--tail", "2"]), 0)
+        self.assertEqual(
+            out.getvalue(),
+            "28 passed in 4.12s\n"
+            "agent: fix verified; ready for review when you are.\n")
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(muse_rex.main(
+                ["--mock", "--json", "capture",
+                 "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                 "--tail", "1"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["tail"], 1)
+        self.assertEqual(
+            payload["screen"],
+            "agent: fix verified; ready for review when you are.\n")
+
+        for bad in ("0", "-1", "10001"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(muse_rex.main(
+                    ["--mock", "capture", "block:x",
+                     "--tail", bad]), 2, bad)
+
+    def test_cli_no_flag_output_unchanged(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(muse_rex.main(
+                ["--mock", "capture",
+                 "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]), 0)
+        self.assertEqual(
+            out.getvalue(),
+            "$ python -m pytest tests/test_value_counts.py -q\n"
+            "............................                                     [100%]\n"
+            "28 passed in 4.12s\n"
+            "agent: fix verified; ready for review when you are.\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(muse_rex.main(
+                ["--mock", "--json", "capture",
+                 "block:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]), 0)
+        self.assertIsNone(json.loads(out.getvalue())["tail"])
+
+
 class SetupGuideTest(unittest.TestCase):
     def test_windows_guide_key_only_no_port_forward(self):
         guide = muse_rex.windows_setup_guide("chris-pc", "chris")
@@ -1412,7 +1516,7 @@ class UnicodeCaptureTest(unittest.TestCase):
     def _run_capture(self, *extra):
         script = (
             "import sys, muse_rex\n"
-            "muse_rex.RexClient.capture = lambda self, target: "
+            "muse_rex.RexClient.capture = lambda self, target, tail=None: "
             "'build \\u2192 done \\u00b7 ok\\n'\n"
             "sys.exit(muse_rex.main([*sys.argv[1:], 'capture', 'pane']))\n"
         )

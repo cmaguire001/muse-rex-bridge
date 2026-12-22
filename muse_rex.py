@@ -535,6 +535,7 @@ _METHOD_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 READ_ONLY_METHODS = frozenset({"server.version", "session.view", "session.list"})
 MAX_SEND_BYTES = 32768
 MAX_CAPTURE_BYTES = 262144
+MAX_CAPTURE_TAIL_LINES = 10000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)|\x1b[@-Z\\-_]|\x1b.")
 
 
@@ -713,6 +714,47 @@ MOCK_WATCH_SCREENS = (
 
 def _mock_watch_screen(step: int) -> str:
     return MOCK_WATCH_SCREENS[min(step, len(MOCK_WATCH_SCREENS) - 1)]
+
+
+def tail_lines(text: str, n: int) -> str:
+    """Return the last *n* lines of *text*, shape preserved.
+
+    A trailing newline terminates the final line rather than adding
+    an empty one, so ``tail_lines("a\\nb\\n", 1)`` is ``"b\\n"``.
+    Fewer than *n* lines returns *text* unchanged.
+    """
+    if not text:
+        return text
+    # Split on \n only: str.splitlines also breaks on \f, \v and
+    # unicode separators, which can occur inside a screen line.
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    if n >= len(lines):
+        return text
+    return "".join(lines[-n:])
+
+
+def _validate_tail(tail: Optional[int]) -> Optional[int]:
+    if tail is None:
+        return None
+    # bool is an int subclass; True is not a line count.
+    if (isinstance(tail, bool) or not isinstance(tail, int)
+            or not 1 <= tail <= MAX_CAPTURE_TAIL_LINES):
+        raise RexError(
+            f"--tail must be an integer between 1 and "
+            f"{MAX_CAPTURE_TAIL_LINES}", exit_code=2)
+    return tail
+
+
+def _tail_and_cap(text: str, tail: Optional[int]) -> str:
+    # Slice before capping: _cap keeps the first bytes, so capping a
+    # huge screen first would truncate away the newest lines -- the
+    # exact lines a tail (and a supervisor) cares about.
+    if tail is not None:
+        text = tail_lines(text, tail)
+    return _cap(text)
 
 
 def _cap(text: str) -> str:
@@ -1013,7 +1055,8 @@ class RexClient:
                 f"ambiguous session target {target!r}: {len(matches)} sessions match; use a session id")
         return matches[0] if matches else None
 
-    def capture(self, target: str) -> str:
+    def capture(self, target: str,
+                tail: Optional[int] = None) -> str:
         """Return the current screen text for a session or terminal block.
 
         ``sessions`` lists session labels/ids, so capture accepts those
@@ -1022,16 +1065,26 @@ class RexClient:
         against Rex 1.0.1: ``-b <session-label>`` fails with
         "block target not found", while ``-s <session-label>`` prints
         the session's focused terminal.
+
+        ``tail`` keeps only the last N lines of the screen (sliced
+        before the size cap, so the newest lines survive). A screen
+        is not scrollback: lines already scrolled off cannot be
+        recovered by tailing.
         """
+        tail = _validate_tail(tail)
         _validate_target(target, "capture")
         if target.startswith("block:"):
-            return _cap(self._run("capture", "-b", target).stdout)
+            return _tail_and_cap(
+                self._run("capture", "-b", target).stdout, tail)
         session = self._resolve_session(target)
         if session is not None:
             # Pass immutable id, not label: labels can duplicate/rename
             # between ls and capture (TOCTOU / wrong-pane).
-            return _cap(self._run("capture", "-s", session["session_id"]).stdout)
-        return _cap(self._run("capture", "-b", target).stdout)
+            return _tail_and_cap(
+                self._run("capture", "-s", session["session_id"]).stdout,
+                tail)
+        return _tail_and_cap(
+            self._run("capture", "-b", target).stdout, tail)
 
     def send(self, session: str, text: str, window: Optional[int] = None,
              *, approved: bool = False,
@@ -1183,7 +1236,9 @@ class TmuxClient:
         return [{"session_id": name, "label": name}
                 for name in out.splitlines() if name.strip()]
 
-    def capture(self, target: str) -> str:
+    def capture(self, target: str,
+                tail: Optional[int] = None) -> str:
+        tail = _validate_tail(tail)
         _validate_target(target, "capture")
         names = [s["label"] for s in self.sessions()]
         if target not in names:
@@ -1191,8 +1246,9 @@ class TmuxClient:
         if self.mock:
             screen = _mock_watch_screen(self._mock_captures)
             self._mock_captures += 1
-            return screen
-        return _cap(self._run("capture-pane", "-p", "-t", target).stdout)
+            return _tail_and_cap(screen, tail)
+        return _tail_and_cap(
+            self._run("capture-pane", "-p", "-t", target).stdout, tail)
 
     def send(self, session: str, text: str,
              window: Optional[int] = None, *, approved: bool = False,
@@ -1978,6 +2034,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_capture = sub.add_parser("capture", help="print a session or terminal block's screen")
     p_capture.add_argument("block", help="session label/id (from `sessions`) or block id/label")
+    p_capture.add_argument(
+        "--tail", type=int, default=None, metavar="N",
+        help=f"print only the last N lines of the screen "
+             f"(1-{MAX_CAPTURE_TAIL_LINES}); a screen is not "
+             f"scrollback, so scrolled-off lines are not recovered")
 
     p_watch = sub.add_parser(
         "watch",
@@ -2300,9 +2361,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _print_sessions(client.sessions(), args.json, args.mock)
             return 0
         if args.command == "capture":
-            screen = client.capture(args.block)
+            screen = client.capture(args.block, tail=args.tail)
             if args.json:
-                print(json.dumps({"block": args.block, "screen": screen}, indent=2))
+                print(json.dumps(
+                    {"block": args.block, "tail": args.tail,
+                     "screen": screen}, indent=2))
             else:
                 screen = sanitize_terminal(screen)
                 sys.stdout.write(screen if screen.endswith("\n") else screen + "\n")
