@@ -81,6 +81,48 @@ The same loop supervises any long-running terminal job. A Snakemake workflow in 
 
 Bioinformatics, builds, data jobs — if it runs in a terminal and can stop to ask, it can be supervised the same way.
 
+### Example: Claude Code supervising Rex sessions
+
+The bridge is agent-agnostic: any assistant or script that can run a
+command can drive it. With Claude Code on your laptop and agents running
+in Rex on your desktop, Claude Code can watch a session and only type
+when you approve:
+
+```bash
+pipx install muse-rex-bridge
+export REX_SERVER=ssh://user@desktop
+muse-rex doctor
+```
+
+Allow the read-only commands in `.claude/settings.json` and make sends
+always ask:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(muse-rex doctor)",
+      "Bash(muse-rex sessions)",
+      "Bash(muse-rex capture *)",
+      "Bash(muse-rex watch *)",
+      "Bash(muse-rex audit *)"
+    ],
+    "ask": ["Bash(muse-rex send *)"]
+  }
+}
+```
+
+Then: "Watch the refactor session and tell me when it needs a decision.
+Don't type anything without asking me." Claude Code runs
+`muse-rex watch refactor`, which exits 2 when the agent is waiting on a
+prompt, reports the question to you, and only runs
+`muse-rex send refactor "<your exact text>" --yes` after you approve -
+with Claude Code's own permission prompt as a second gate.
+
+This is an example workflow built on the CLI surface; it has not been
+live-tested with Claude Code by the maintainer. If you run it, a report
+(or a fix) in the issues is very welcome.
+
 ## Three jobs it's built for
 
 ### 1. Multi-agent traffic control — one queue, not four panes
